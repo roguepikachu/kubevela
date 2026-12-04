@@ -385,7 +385,10 @@ func (k *Keyring) resign(ctx context.Context, app *metav1.PartialObjectMetadata)
 	k.Sign(&app.ObjectMeta)
 	signed := app.Annotations[oam.AnnotationApplicationIdentitySignature]
 	if err := k.client.Patch(ctx, app, patch); err != nil {
-		if !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
+		if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
+			klog.V(2).InfoS("An Application changed while its identity was being signed again; the next pass sees it",
+				"application", klog.KObj(app), "reason", err.Error())
+		} else {
 			klog.ErrorS(err, "Failed to sign the identity of an Application again", "application", klog.KObj(app))
 		}
 		return keyID
@@ -397,6 +400,7 @@ func (k *Keyring) resign(ctx context.Context, app *metav1.PartialObjectMetadata)
 			"application", klog.KObj(app))
 		return keyID
 	}
+	klog.InfoS("Signed the identity of an Application again", "application", klog.KObj(app), "from", keyID, "to", k.keyID)
 	return k.keyID
 }
 
