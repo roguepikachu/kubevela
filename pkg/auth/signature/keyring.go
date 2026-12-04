@@ -190,6 +190,15 @@ func (k *Keyring) load(keys *corev1.ConfigMap) {
 			public[id], renewed[id] = entry.PublicKey, entry.RenewTime
 		}
 	}
+	if k.private != nil {
+		// This process's own key is never forgotten: what it signed must verify here even
+		// while the ConfigMap is without the key, until the next renewal publishes it again.
+		if _, published := public[k.keyID]; !published {
+			klog.InfoS("This process's identity signing key is not published; it is published again at the next renewal",
+				"configMap", klog.KRef(k.namespace, KeysConfigMapName), "key", k.keyID)
+			public[k.keyID] = k.private.Public().(ed25519.PublicKey)
+		}
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.public, k.renewed = public, renewed
@@ -213,14 +222,14 @@ func parsePublishedKey(value string) (publishedKey, bool) {
 // added to a signed identity afterwards. It is JSON so that no value can be mistaken for the
 // start of the next.
 //
-// The Application is named by its generateName when it has one, and by its name otherwise. The
-// webhook signs at admission, where an Application created from a generateName has no name yet;
-// the generateName is what both the webhook then and the controller later can read.
-func payload(meta *metav1.ObjectMeta) []byte {
+// The Application is named by its name. Only one created from a generateName has none yet
+// when the webhook signs it at admission; that signature names it by the generateName instead
+// (provisional), until the leader signs it again by its name.
+func payload(meta *metav1.ObjectMeta, provisional bool) []byte {
 	annotations := meta.GetAnnotations()
 	namedBy, name := "name", meta.GetName()
-	if generateName := meta.GetGenerateName(); generateName != "" {
-		namedBy, name = "generateName", generateName
+	if provisional {
+		namedBy, name = "generateName", meta.GetGenerateName()
 	}
 	bs, _ := json.Marshal([]string{payloadVersion, meta.GetNamespace(), namedBy, name,
 		annotations[oam.AnnotationApplicationUsername], annotations[oam.AnnotationApplicationGroup],
@@ -234,7 +243,7 @@ func (k *Keyring) Sign(meta *metav1.ObjectMeta) {
 	if k.private == nil {
 		return
 	}
-	signature := ed25519.Sign(k.private, payload(meta))
+	signature := ed25519.Sign(k.private, payload(meta, meta.GetName() == ""))
 	metav1.SetMetaDataAnnotation(meta, oam.AnnotationApplicationIdentitySignature,
 		k.keyID+"."+base64.RawURLEncoding.EncodeToString(signature))
 }
@@ -256,9 +265,16 @@ func signedWith(meta *metav1.ObjectMeta) (keyID string, signature []byte, ok boo
 // published key. A key that is not known is looked for in the ConfigMap once before the
 // signature is refused, since another replica may have published it after the last load.
 func (k *Keyring) Verify(ctx context.Context, meta *metav1.ObjectMeta) bool {
+	verified, _ := k.verify(ctx, meta)
+	return verified
+}
+
+// verify is Verify, and also reports whether the signature names the Application by its
+// generateName only, as one made at the admission of a create from a generateName does.
+func (k *Keyring) verify(ctx context.Context, meta *metav1.ObjectMeta) (verified, provisional bool) {
 	keyID, signature, ok := signedWith(meta)
 	if !ok {
-		return false
+		return false, false
 	}
 	public, ok := k.publicKey(keyID)
 	if !ok && k.worthLookingFor(keyID) {
@@ -266,13 +282,21 @@ func (k *Keyring) Verify(ctx context.Context, meta *metav1.ObjectMeta) bool {
 			// Not remembered as unknown: the key may well be published, and the next
 			// reconcile should look again rather than refuse the identity for a while.
 			klog.ErrorS(err, "Failed to read the identity signing keys", "configMap", klog.KRef(k.namespace, KeysConfigMapName))
-			return false
+			return false, false
 		}
 		if public, ok = k.publicKey(keyID); !ok {
 			k.rememberUnknown(keyID)
 		}
 	}
-	return ok && ed25519.Verify(public, payload(meta), signature)
+	switch {
+	case !ok:
+		return false, false
+	case ed25519.Verify(public, payload(meta, false), signature):
+		return true, false
+	case meta.GetGenerateName() != "" && ed25519.Verify(public, payload(meta, true), signature):
+		return true, true
+	}
+	return false, false
 }
 
 func (k *Keyring) publicKey(keyID string) (ed25519.PublicKey, bool) {
@@ -302,7 +326,7 @@ func (k *Keyring) rememberUnknown(keyID string) {
 }
 
 // Resign signs again, with this process's key, every Application whose identity was signed by
-// a key that has lost its process, then removes from the ConfigMap each key that no Application
+// a key that has lost its process, or provisionally at its creation, then removes from the ConfigMap each key that no Application
 // names and that no process has renewed within KeyRetention. An identity without a signature
 // that verifies is left as it is: signing it would vouch for something the webhook never
 // stamped. A key another replica still holds is left to sign for itself.
@@ -341,23 +365,36 @@ func (k *Keyring) Resign(ctx context.Context) error {
 }
 
 // resign signs app's identity with this process's key when a key without a process signed it,
-// and returns the name of the key app's signature names afterwards, or "" for none.
+// or when the signature is a provisional one, and returns the name of the key app's signature
+// names afterwards, or "" for none.
 func (k *Keyring) resign(ctx context.Context, app *metav1.PartialObjectMetadata) string {
 	keyID, _, ok := signedWith(&app.ObjectMeta)
 	if !ok {
 		return ""
 	}
-	if keyID == k.keyID || !k.holderGone(keyID) || !k.Verify(ctx, &app.ObjectMeta) {
+	verified, provisional := k.verify(ctx, &app.ObjectMeta)
+	if !verified || (!provisional && (keyID == k.keyID || !k.holderGone(keyID))) {
 		return keyID
 	}
+	// An item of a metadata list does not say what it is the metadata of, and the patch
+	// needs that to find the resource.
+	app.SetGroupVersionKind(v1beta1.ApplicationKindVersionKind)
 	// The lock on the resource version leaves alone an Application written since it was
 	// listed: its identity may have changed, and the next pass sees it again.
 	patch := client.MergeFromWithOptions(app.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	k.Sign(&app.ObjectMeta)
+	signed := app.Annotations[oam.AnnotationApplicationIdentitySignature]
 	if err := k.client.Patch(ctx, app, patch); err != nil {
 		if !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
 			klog.ErrorS(err, "Failed to sign the identity of an Application again", "application", klog.KObj(app))
 		}
+		return keyID
+	}
+	// The webhook lets this process's writes through as they are. Were it not to know them for
+	// vela-core's, it would put the old signature back, and the old key is then still needed.
+	if app.Annotations[oam.AnnotationApplicationIdentitySignature] != signed {
+		klog.InfoS("The signature this process wrote on an Application was not kept; the webhook does not take this process for vela-core",
+			"application", klog.KObj(app))
 		return keyID
 	}
 	return k.keyID
@@ -386,7 +423,8 @@ func (p periodic) Start(ctx context.Context) error {
 func (p periodic) NeedLeaderElection() bool { return p.leaderOnly }
 
 // Renewer keeps this process's public key published, in every replica, and picks up the keys
-// other replicas publish.
+// other replicas publish and drop. A process that only verifies publishes nothing and only
+// picks them up.
 func (k *Keyring) Renewer() manager.Runnable {
 	return periodic{fn: func(ctx context.Context) {
 		if err := k.Publish(ctx); err != nil {

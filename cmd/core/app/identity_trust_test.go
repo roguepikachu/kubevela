@@ -103,6 +103,14 @@ var _ = Describe("Authentication needs the webhook that stamps identities", func
 			Expect(manifests).To(ContainSubstring("--feature-gates=VerifyApplicationIdentity=true"))
 		})
 
+		It("renders with the values of a release older than these settings", func() {
+			manifests, err := renderChart(map[string]interface{}{"authentication": authentication(map[string]interface{}{
+				"verifyIdentity": nil, "protectIdentityKeys": nil})})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(manifests).To(ContainSubstring("--feature-gates=VerifyApplicationIdentity=false"))
+			Expect(manifests).To(ContainSubstring("kind: ValidatingAdmissionPolicy\n"), "the keys are guarded unless that is declined")
+		})
+
 		It("lets only vela-core write the identity signing keys", func() {
 			manifests, err := renderChart(map[string]interface{}{"authentication": authentication(nil)})
 			Expect(err).NotTo(HaveOccurred())

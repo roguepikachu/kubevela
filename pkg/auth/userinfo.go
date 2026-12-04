@@ -40,6 +40,38 @@ const (
 	groupSeparator = ","
 )
 
+// IdentityAnnotations are the annotations the identity an Application runs as is read from,
+// and the signature over them. They are the webhook's to write: nothing else that writes an
+// Application's metadata should carry them along.
+var IdentityAnnotations = []string{
+	oam.AnnotationApplicationUsername,
+	oam.AnnotationApplicationGroup,
+	oam.AnnotationApplicationServiceAccountName,
+	oam.AnnotationApplicationIdentitySignature,
+}
+
+// CarryIdentity makes to run as what from runs as: it sets to's identity annotations to
+// from's, absent ones included. A copy of an Application, such as the one a revision holds,
+// keeps the identity of the day it was made; the live Application has the one it runs as now.
+func CarryIdentity(from, to *metav1.ObjectMeta) {
+	for _, key := range IdentityAnnotations {
+		if value, ok := from.GetAnnotations()[key]; ok {
+			metav1.SetMetaDataAnnotation(to, key, value)
+		} else {
+			delete(to.Annotations, key)
+		}
+	}
+}
+
+// CheckGroupPattern reports a group pattern that cannot be matched against. The pattern is
+// read on every reconcile, so one that does not compile is refused at start instead.
+func CheckGroupPattern() error {
+	if _, err := regexp.Compile(strings.ReplaceAll(AuthenticationGroupPattern, "*", ".*")); err != nil {
+		return fmt.Errorf("--authentication-group-pattern %q is not a pattern groups can be matched against: %w", AuthenticationGroupPattern, err)
+	}
+	return nil
+}
+
 // ContextWithUserInfo inject username & group from app annotations into context
 // If serviceAccount is set and username is empty, identity will user the serviceAccount
 func ContextWithUserInfo(ctx context.Context, app *v1beta1.Application) context.Context {
@@ -121,12 +153,13 @@ func identityTrusted(obj *metav1.ObjectMeta) bool {
 }
 
 // RecordedUser is the author obj records, as a SubjectAccessReview asks about them: its username
-// and groups. ok is true when AuthenticateApplication is on, the username is stamped
+// and groups. A recorded identity that is not trusted is not the author: the Application runs as
+// the default user, and that is who is reported, so a check is still made against it. ok is true when AuthenticateApplication is on, the username is stamped
 // (authentication.withUser) and obj records one. The mutating webhook then stamps it from the
 // request for every writer but KubeVela's own, whose Applications keep the annotations it wrote.
 func RecordedUser(obj *metav1.ObjectMeta) (authv1.UserInfo, bool) {
 	if !utilfeature.DefaultMutableFeatureGate.Enabled(features.AuthenticateApplication) || !AuthenticationWithUser ||
-		obj.GetAnnotations()[oam.AnnotationApplicationUsername] == "" || !identityTrusted(obj) {
+		obj.GetAnnotations()[oam.AnnotationApplicationUsername] == "" {
 		return authv1.UserInfo{}, false
 	}
 	author := GetUserInfoInAnnotation(obj)

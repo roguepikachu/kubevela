@@ -107,11 +107,12 @@ var _ = Describe("The identity read from an Application", func() {
 				Expect(got.GetGroups()).To(BeEmpty())
 			})
 
-			It("is not what RecordedUser reports as an author", func() {
+			It("is reported by RecordedUser as the default user, so that checks are made against what it runs as", func() {
 				VerifyIdentity = func(*metav1.ObjectMeta) bool { return false }
 				author, ok := RecordedUser(stored("alice", "kubevela:team-a"))
-				Expect(ok).To(BeFalse())
-				Expect(author.Username).To(BeEmpty())
+				Expect(ok).To(BeTrue())
+				Expect(author.Username).To(Equal("kubevela:vela-core"))
+				Expect(author.Groups).To(BeEmpty())
 			})
 		})
 
@@ -122,6 +123,28 @@ var _ = Describe("The identity read from an Application", func() {
 			VerifyIdentity = func(*metav1.ObjectMeta) bool { return false }
 			Expect(GetUserInfoInAnnotation(stored("alice", "kubevela:team-a")).GetName()).To(Equal("alice"))
 		})
+	})
+
+	It("is carried from the live Application to a copy of it, absent annotations included", func() {
+		live := stored("bob", "kubevela:team-b")
+		live.Annotations[oam.AnnotationApplicationIdentitySignature] = "0123456789abcdef.AAAA"
+		delete(live.Annotations, oam.AnnotationApplicationGroup)
+		copied := stored("alice", "kubevela:team-a")
+		copied.Annotations[oam.AnnotationApplicationServiceAccountName] = "deployer"
+		copied.Annotations["note"] = "kept"
+
+		CarryIdentity(live, copied)
+		Expect(copied.Annotations).To(Equal(map[string]string{
+			oam.AnnotationApplicationUsername:          "bob",
+			oam.AnnotationApplicationIdentitySignature: "0123456789abcdef.AAAA",
+			"note": "kept",
+		}))
+	})
+
+	It("has a group pattern that is refused at start when groups cannot be matched against it", func() {
+		Expect(CheckGroupPattern()).To(Succeed())
+		AuthenticationGroupPattern = "kubevela:("
+		Expect(CheckGroupPattern()).To(MatchError(ContainSubstring("--authentication-group-pattern")))
 	})
 
 	It("is read as written with AuthenticateApplication off", func() {

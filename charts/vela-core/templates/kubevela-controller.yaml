@@ -453,7 +453,7 @@ spec:
             {{- if not .Values.admissionWebhooks.enabled }}
             {{- fail "authentication.enabled needs admissionWebhooks.enabled: the mutating webhook records who wrote an Application, and without it anyone who can write an Application chooses the identity it runs as" }}
             {{- end }}
-            - "--feature-gates=VerifyApplicationIdentity={{ .Values.authentication.verifyIdentity | toString }}"
+            - "--feature-gates=VerifyApplicationIdentity={{ .Values.authentication.verifyIdentity | default false | toString }}"
             {{ if .Values.authentication.withUser }}
             - "--authentication-with-user"
             {{ end }}

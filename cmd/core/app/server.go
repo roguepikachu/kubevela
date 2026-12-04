@@ -134,10 +134,17 @@ func run(ctx context.Context, coreOptions *options.CoreOptions) error {
 	// Sync configurations
 	klog.V(2).InfoS("Syncing configurations to global variables")
 	syncConfigurations(ctx, coreOptions)
-	if err := requireIdentityWebhook(utilfeature.DefaultMutableFeatureGate.Enabled(features.AuthenticateApplication),
-		coreOptions.Webhook.UseWebhook, sharding.EnableSharding && !sharding.IsMaster()); err != nil {
-		klog.ErrorS(err, "Refusing to start")
-		return err
+	// A worker shard serves no webhook, whatever --use-webhook says: the master shard does.
+	workerShard := sharding.EnableSharding && !sharding.IsMaster()
+	if utilfeature.DefaultMutableFeatureGate.Enabled(features.AuthenticateApplication) {
+		if err := requireIdentityWebhook(true, coreOptions.Webhook.UseWebhook, workerShard); err != nil {
+			klog.ErrorS(err, "Refusing to start")
+			return err
+		}
+		if err := auth.CheckGroupPattern(); err != nil {
+			klog.ErrorS(err, "Refusing to start")
+			return err
+		}
 	}
 	if err := httpguard.CheckBounds(); err != nil {
 		return err
@@ -270,7 +277,7 @@ func run(ctx context.Context, coreOptions *options.CoreOptions) error {
 
 	controllerNamespace := resolveControllerNamespace(coreOptions.Server.LeaderElectionNamespace)
 	if utilfeature.DefaultMutableFeatureGate.Enabled(features.AuthenticateApplication) {
-		if err := setupIdentitySignature(ctx, kubeConfig, manager, controllerNamespace, coreOptions.Webhook.UseWebhook); err != nil {
+		if err := setupIdentitySignature(ctx, kubeConfig, manager, controllerNamespace, coreOptions.Webhook.UseWebhook && !workerShard); err != nil {
 			klog.ErrorS(err, "Failed to set up identity signing")
 			return fmt.Errorf("failed to set up identity signing: %w", err)
 		}
@@ -478,8 +485,8 @@ const identityVerifyTimeout = 10 * time.Second
 
 // setupIdentitySignature gives the webhook a key to sign the identities it stamps with, and the
 // controller the published keys to verify them against. The private key is made here and kept
-// in memory only; its public half goes to a ConfigMap in namespace. Without the webhook, this
-// process signs nothing and only verifies.
+// in memory only; its public half goes to a ConfigMap in namespace. A process that serves no
+// webhook (signing false) makes no key, writes nothing and only verifies.
 func setupIdentitySignature(ctx context.Context, kubeConfig *rest.Config, mgr ctrl.Manager, namespace string, signing bool) error {
 	// Uncached: the keys are read before the manager's cache starts, and a cache would watch
 	// every ConfigMap in the cluster.
@@ -499,13 +506,13 @@ func setupIdentitySignature(ctx context.Context, kubeConfig *rest.Config, mgr ct
 		defer cancel()
 		return keyring.Verify(verifyCtx, obj)
 	}
+	if err := mgr.Add(keyring.Renewer()); err != nil {
+		return err
+	}
 	if !signing {
 		return nil
 	}
 	auth.SignIdentity = keyring.Sign
-	if err := mgr.Add(keyring.Renewer()); err != nil {
-		return err
-	}
 	return mgr.Add(keyring.Resigner())
 }
 

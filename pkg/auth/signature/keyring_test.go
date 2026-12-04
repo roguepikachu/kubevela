@@ -20,6 +20,9 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
+	"fmt"
+	"slices"
+	"sync"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -177,19 +180,63 @@ var _ = Describe("The signature on an Application's identity", func() {
 		Expect(keys.Data).To(HaveLen(1), "a process that does not sign publishes no key")
 	})
 
-	It("is accepted for an Application created from a generateName", func() {
+	Describe("for an Application created from a generateName", func() {
+		// admitted is the Application as the webhook sees it at the create: no name yet.
+		admitted := func(keyring *Keyring) *metav1.ObjectMeta {
+			meta := stamped()
+			meta.Name, meta.GenerateName = "", "example-"
+			keyring.Sign(meta)
+			return meta
+		}
+
+		It("is accepted once the API server has given it a name", func() {
+			keyring := started()
+			stored := admitted(keyring)
+			stored.Name = "example-x7k2p"
+			Expect(keyring.Verify(ctx, stored)).To(BeTrue())
+		})
+
+		It("is not accepted on an Application of another generateName, or of none", func() {
+			keyring := started()
+			other := admitted(keyring)
+			other.Name, other.GenerateName = "other-x7k2p", "other-"
+			Expect(keyring.Verify(ctx, other)).To(BeFalse())
+			other.GenerateName = ""
+			Expect(keyring.Verify(ctx, other)).To(BeFalse())
+		})
+
+		It("is made again by the leader for the name, and then holds whatever becomes of the generateName", func() {
+			keyring := started()
+			stored := admitted(keyring)
+			stored.Name = "example-x7k2p"
+			Expect(cli.Create(ctx, &v1beta1.Application{ObjectMeta: *stored})).To(Succeed())
+
+			Expect(keyring.Resign(ctx)).To(Succeed())
+
+			app := &v1beta1.Application{}
+			Expect(cli.Get(ctx, client.ObjectKey{Namespace: "team-a", Name: "example-x7k2p"}, app)).To(Succeed())
+			Expect(app.Annotations[oam.AnnotationApplicationIdentitySignature]).
+				NotTo(Equal(stored.Annotations[oam.AnnotationApplicationIdentitySignature]))
+			app.GenerateName = ""
+			Expect(keyring.Verify(ctx, &app.ObjectMeta)).To(BeTrue())
+		})
+	})
+
+	It("still accepts what this process signed while its key is missing from the ConfigMap", func() {
 		keyring := started()
-		atAdmission := stamped()
-		atAdmission.Name, atAdmission.GenerateName = "", "example-"
-		keyring.Sign(atAdmission)
+		meta := stamped()
+		keyring.Sign(meta)
+		Expect(cli.Delete(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: systemNamespace, Name: KeysConfigMapName}})).To(Succeed())
 
-		stored := atAdmission.DeepCopy()
-		stored.Name = "example-x7k2p"
-		Expect(keyring.Verify(ctx, stored)).To(BeTrue())
+		stranger := stamped()
+		stranger.Annotations[oam.AnnotationApplicationIdentitySignature] = "0123456789abcdef.AAAA"
+		Expect(keyring.Verify(ctx, stranger)).To(BeFalse()) // reads the ConfigMap again, and finds none
+		Expect(keyring.Verify(ctx, meta)).To(BeTrue())
 
-		elsewhere := stored.DeepCopy()
-		elsewhere.GenerateName = "other-"
-		Expect(keyring.Verify(ctx, elsewhere)).To(BeFalse())
+		Expect(keyring.Publish(ctx)).To(Succeed())
+		keys := &corev1.ConfigMap{}
+		Expect(cli.Get(ctx, client.ObjectKey{Namespace: systemNamespace, Name: KeysConfigMapName}, keys)).To(Succeed())
+		Expect(keys.Data).To(HaveKey(keyring.keyID), "the next renewal publishes the key again")
 	})
 
 	It("is looked for again after the keys could not be read", func() {
@@ -212,6 +259,99 @@ var _ = Describe("The signature on an Application's identity", func() {
 		Expect(verifier.Verify(ctx, meta)).To(BeFalse())
 		failing = false
 		Expect(verifier.Verify(ctx, meta)).To(BeTrue(), "the failed read is not remembered as an unknown key")
+	})
+
+	It("holds through restarts and several replicas signing, verifying and signing again at once", func() {
+		const (
+			generations = 4 // K1..K4: every replica restarts between generations
+			replicas    = 3 // P1..P3
+			perReplica  = 8 // Applications each replica signs in a generation
+		)
+		clock := time.Now()
+		var mu sync.Mutex
+		now := func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
+		advance := func(d time.Duration) { mu.Lock(); defer mu.Unlock(); clock = clock.Add(d) }
+		start := func() *Keyring {
+			keyring, err := New(cli, systemNamespace, true)
+			Expect(err).NotTo(HaveOccurred())
+			keyring.now = now
+			Expect(keyring.Publish(ctx)).To(Succeed())
+			return keyring
+		}
+		verifiedBy := func(keyring *Keyring, name string) bool {
+			app := &v1beta1.Application{}
+			Expect(cli.Get(ctx, client.ObjectKey{Namespace: "team-a", Name: name}, app)).To(Succeed())
+			return keyring.Verify(ctx, &app.ObjectMeta)
+		}
+
+		var honest, tampered []string
+		for generation := 1; generation <= generations; generation++ {
+			running := make([]*Keyring, replicas)
+			for i := range running {
+				running[i] = start()
+			}
+
+			// Every replica signs new Applications while the others verify and the leader signs again.
+			var wg sync.WaitGroup
+			for i, replica := range running {
+				wg.Add(1)
+				go func() {
+					defer GinkgoRecover()
+					defer wg.Done()
+					for n := 0; n < perReplica; n++ {
+						meta := stamped()
+						meta.Name = fmt.Sprintf("app-k%d-p%d-%d", generation, i+1, n)
+						replica.Sign(meta)
+						Expect(cli.Create(ctx, &v1beta1.Application{ObjectMeta: *meta})).To(Succeed())
+						for _, other := range running {
+							Expect(other.Verify(ctx, meta)).To(BeTrue(), "%s signed by replica %d", meta.Name, i+1)
+						}
+						Expect(replica.Publish(ctx)).To(Succeed())
+					}
+				}()
+			}
+			wg.Add(1)
+			go func() {
+				defer GinkgoRecover()
+				defer wg.Done()
+				for n := 0; n < 5; n++ {
+					Expect(running[0].Resign(ctx)).To(Succeed())
+				}
+			}()
+			wg.Wait()
+			for i := range running {
+				for n := 0; n < perReplica; n++ {
+					honest = append(honest, fmt.Sprintf("app-k%d-p%d-%d", generation, i+1, n))
+				}
+			}
+
+			// One Application of this generation has its identity changed where no webhook sees it.
+			victim := &v1beta1.Application{}
+			name := fmt.Sprintf("app-k%d-p1-0", generation)
+			Expect(cli.Get(ctx, client.ObjectKey{Namespace: "team-a", Name: name}, victim)).To(Succeed())
+			victim.Annotations[oam.AnnotationApplicationGroup] = "kubevela:admins"
+			Expect(cli.Update(ctx, victim)).To(Succeed())
+			tampered = append(tampered, name)
+
+			// The replicas of this generation go away: nobody renews their keys any more. The
+			// next generation's leader signs again what they signed, then forgets their keys.
+			advance(2 * KeyRetention)
+			leader := start()
+			Expect(leader.Resign(ctx)).To(Succeed())
+
+			keys := &corev1.ConfigMap{}
+			Expect(cli.Get(ctx, client.ObjectKey{Namespace: systemNamespace, Name: KeysConfigMapName}, keys)).To(Succeed())
+			Expect(len(keys.Data)).To(BeNumerically("<=", 1+generation), "old keys do not pile up: the leader's, and one per tampered Application")
+			for _, name := range honest {
+				if !slices.Contains(tampered, name) {
+					Expect(verifiedBy(leader, name)).To(BeTrue(), "%s after generation %d", name, generation)
+				}
+			}
+			for _, name := range tampered {
+				Expect(verifiedBy(leader, name)).To(BeFalse(), "%s was tampered with and never verifies again", name)
+			}
+		}
+		Expect(honest).To(HaveLen(generations * replicas * perReplica))
 	})
 
 	Describe("after a restart", func() {
