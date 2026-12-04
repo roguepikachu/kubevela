@@ -34,8 +34,11 @@ import (
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	"github.com/oam-dev/kubevela/apis/types"
 	"github.com/oam-dev/kubevela/pkg/auth"
+	"github.com/oam-dev/kubevela/pkg/auth/signature"
 	"github.com/oam-dev/kubevela/pkg/features"
 	"github.com/oam-dev/kubevela/pkg/oam"
+	corev1 "k8s.io/api/core/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 var _ = Describe("Test Application Mutator", func() {
@@ -239,5 +242,132 @@ var _ = Describe("The identity an Application runs as", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(app.Annotations).To(HaveKeyWithValue(oam.AnnotationApplicationUsername, "carol"))
 		Expect(app.Annotations).To(HaveKeyWithValue(oam.AnnotationApplicationGroup, "kubevela:team-c"))
+	})
+})
+
+var _ = Describe("The signature on the identity an Application runs as", func() {
+	const vouched = "kubevela:team-a"
+
+	var (
+		handler *MutatingHandler
+		keyring *signature.Keyring
+	)
+
+	BeforeEach(func() {
+		handler = &MutatingHandler{skipUsers: []string{types.VelaCoreName}, Decoder: decoder}
+		Expect(utilfeature.DefaultMutableFeatureGate.Set(fmt.Sprintf("%s=true", features.AuthenticateApplication))).To(Succeed())
+		withUser, sign := auth.AuthenticationWithUser, auth.SignIdentity
+		auth.AuthenticationWithUser = true
+		DeferCleanup(func() { auth.AuthenticationWithUser, auth.SignIdentity = withUser, sign })
+
+		scheme := runtime.NewScheme()
+		Expect(corev1.AddToScheme(scheme)).To(Succeed())
+		var err error
+		keyring, err = signature.New(fake.NewClientBuilder().WithScheme(scheme).Build(), "vela-system", true)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(keyring.Publish(ctx)).To(Succeed())
+		auth.SignIdentity = keyring.Sign
+	})
+
+	written := func(annotations map[string]string) *v1beta1.Application {
+		return &v1beta1.Application{
+			ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: "team-a", Annotations: annotations},
+			Spec:       v1beta1.ApplicationSpec{Components: []common.ApplicationComponent{{Name: "web", Type: "webservice"}}},
+		}
+	}
+	request := func(operation admissionv1.Operation, username string, groups ...string) admission.Request {
+		return admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: operation, UserInfo: authv1.UserInfo{Username: username, Groups: groups}}}
+	}
+	// created is an Application alice created through the webhook: stamped and signed.
+	created := func() *v1beta1.Application {
+		app := written(nil)
+		_, err := handler.handleIdentity(ctx, request(admissionv1.Create, "alice", vouched), nil, app)
+		Expect(err).NotTo(HaveOccurred())
+		return app
+	}
+
+	It("is made for the requester the webhook stamps", func() {
+		app := created()
+		Expect(app.Annotations).To(HaveKeyWithValue(oam.AnnotationApplicationUsername, "alice"))
+		Expect(keyring.Verify(ctx, &app.ObjectMeta)).To(BeTrue())
+	})
+
+	It("replaces one the requester wrote, along with the identity they wrote", func() {
+		app := written(map[string]string{
+			oam.AnnotationApplicationUsername:          "system:admin",
+			oam.AnnotationApplicationGroup:             "system:masters",
+			oam.AnnotationApplicationIdentitySignature: "0123456789abcdef.AAAA",
+		})
+		_, err := handler.handleIdentity(ctx, request(admissionv1.Create, "mallory", "kubevela:team-b"), nil, app)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(app.Annotations).To(HaveKeyWithValue(oam.AnnotationApplicationUsername, "mallory"))
+		Expect(app.Annotations).To(HaveKeyWithValue(oam.AnnotationApplicationGroup, "kubevela:team-b"))
+		Expect(keyring.Verify(ctx, &app.ObjectMeta)).To(BeTrue())
+	})
+
+	It("is made again for the requester when the update changes what the Application runs", func() {
+		oldApp := created()
+		app := oldApp.DeepCopy()
+		app.Spec.Components[0].Type = "worker"
+		_, err := handler.handleIdentity(ctx, request(admissionv1.Update, "bob", "kubevela:team-b"), oldApp, app)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(app.Annotations).To(HaveKeyWithValue(oam.AnnotationApplicationUsername, "bob"))
+		Expect(keyring.Verify(ctx, &app.ObjectMeta)).To(BeTrue())
+	})
+
+	DescribeTable("stays as it was when the update leaves what the Application runs alone",
+		func(change func(app *v1beta1.Application)) {
+			oldApp := created()
+			app := oldApp.DeepCopy()
+			change(app)
+			_, err := handler.handleIdentity(ctx, request(admissionv1.Update, "mallory", "kubevela:team-b"), oldApp, app)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(app.Annotations).To(Equal(oldApp.Annotations))
+			Expect(keyring.Verify(ctx, &app.ObjectMeta)).To(BeTrue())
+		},
+		Entry("a finalizer is added", func(app *v1beta1.Application) { app.Finalizers = []string{"backup.example/hold"} }),
+		Entry("the requester writes a signature", func(app *v1beta1.Application) {
+			app.Annotations[oam.AnnotationApplicationIdentitySignature] = "0123456789abcdef.AAAA"
+		}),
+		Entry("the requester removes the signature", func(app *v1beta1.Application) {
+			delete(app.Annotations, oam.AnnotationApplicationIdentitySignature)
+		}),
+	)
+
+	It("is not added by an update that leaves alone an identity stamped before identities were signed", func() {
+		oldApp := written(map[string]string{oam.AnnotationApplicationUsername: "alice", oam.AnnotationApplicationGroup: vouched})
+		app := oldApp.DeepCopy()
+		app.Finalizers = []string{"backup.example/hold"}
+		_, err := handler.handleIdentity(ctx, request(admissionv1.Update, "mallory"), oldApp, app)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(app.Annotations).NotTo(HaveKey(oam.AnnotationApplicationIdentitySignature))
+	})
+
+	It("is not made for the identity a request under vela-core's own account gives an Application it creates", func() {
+		app := written(map[string]string{oam.AnnotationApplicationUsername: "alice", oam.AnnotationApplicationGroup: vouched})
+		modified, err := handler.handleIdentity(ctx, request(admissionv1.Create, types.VelaCoreName), nil, app)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(modified).To(BeFalse())
+		Expect(app.Annotations).NotTo(HaveKey(oam.AnnotationApplicationIdentitySignature))
+	})
+
+	It("is not made for whatever identity is there when vela-core updates an Application", func() {
+		oldApp := written(map[string]string{oam.AnnotationApplicationUsername: "system:admin", oam.AnnotationApplicationGroup: "system:masters"})
+		app := oldApp.DeepCopy()
+		app.Finalizers = []string{"resourceTracker.core.oam.dev"}
+		modified, err := handler.handleIdentity(ctx, request(admissionv1.Update, types.VelaCoreName), oldApp, app)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(modified).To(BeFalse())
+		Expect(app.Annotations).NotTo(HaveKey(oam.AnnotationApplicationIdentitySignature))
+	})
+
+	It("is left out, and a written one removed, by a webhook that cannot sign", func() {
+		auth.SignIdentity = nil
+		app := written(map[string]string{oam.AnnotationApplicationIdentitySignature: "0123456789abcdef.AAAA"})
+		_, err := handler.handleIdentity(ctx, request(admissionv1.Create, "alice", vouched), nil, app)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(app.Annotations).To(HaveKeyWithValue(oam.AnnotationApplicationUsername, "alice"))
+		Expect(app.Annotations).NotTo(HaveKey(oam.AnnotationApplicationIdentitySignature))
 	})
 })

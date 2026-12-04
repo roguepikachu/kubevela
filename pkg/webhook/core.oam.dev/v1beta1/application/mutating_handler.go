@@ -51,8 +51,10 @@ var _ admission.Handler = &MutatingHandler{}
 
 type appMutator func(ctx context.Context, req admission.Request, oldApp *v1beta1.Application, newApp *v1beta1.Application) (bool, error)
 
-// identityAnnotations name the identity an Application runs as. Only this handler writes them.
-var identityAnnotations = []string{oam.AnnotationApplicationUsername, oam.AnnotationApplicationGroup}
+// identityAnnotations name the identity an Application runs as, and the signature that shows
+// this handler stamped it. Only this handler writes them.
+var identityAnnotations = []string{oam.AnnotationApplicationUsername, oam.AnnotationApplicationGroup,
+	oam.AnnotationApplicationIdentitySignature}
 
 func (h *MutatingHandler) handleIdentity(_ context.Context, req admission.Request, oldApp *v1beta1.Application, app *v1beta1.Application) (bool, error) {
 	if !utilfeature.DefaultMutableFeatureGate.Enabled(features.AuthenticateApplication) {
@@ -60,6 +62,9 @@ func (h *MutatingHandler) handleIdentity(_ context.Context, req admission.Reques
 	}
 
 	if slices.Contains(h.skipUsers, req.UserInfo.Username) {
+		// vela-core's own writes keep the identity they carry, and get no signature for it:
+		// other workloads run under its ServiceAccount, and a signature here would vouch for
+		// whatever identity such a request names.
 		return false, nil
 	}
 
@@ -76,7 +81,21 @@ func (h *MutatingHandler) handleIdentity(_ context.Context, req admission.Reques
 	}
 	klog.Infof("[ApplicationMutatingHandler] Setting UserInfo into Application, UserInfo: %v, Application: %s/%s", req.UserInfo, app.GetNamespace(), app.GetName())
 	auth.SetUserInfoInAnnotation(&app.ObjectMeta, req.UserInfo)
+	signIdentity(app)
 	return true, nil
+}
+
+// signIdentity replaces whatever signature app carries with this webhook's over the identity
+// app now has, and reports whether that changed app. A webhook that cannot sign leaves none, so
+// a signature never outlives the identity it was made for.
+func signIdentity(app *v1beta1.Application) bool {
+	was, had := app.Annotations[oam.AnnotationApplicationIdentitySignature]
+	delete(app.Annotations, oam.AnnotationApplicationIdentitySignature)
+	if auth.SignIdentity != nil {
+		auth.SignIdentity(&app.ObjectMeta)
+	}
+	is, has := app.Annotations[oam.AnnotationApplicationIdentitySignature]
+	return had != has || was != is
 }
 
 // changesWhatRuns is true for an update to the spec, the labels or the annotations, the

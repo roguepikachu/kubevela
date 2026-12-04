@@ -94,14 +94,30 @@ func SetUserInfoInAnnotation(obj *metav1.ObjectMeta, userInfo authv1.UserInfo) {
 	} else {
 		delete(obj.Annotations, oam.AnnotationApplicationUsername)
 	}
-	re := regexp.MustCompile(strings.ReplaceAll(AuthenticationGroupPattern, "*", ".*"))
+	admitted := groupAdmitter()
 	var groups []string
 	for _, group := range userInfo.Groups {
-		if re.MatchString(group) {
+		if admitted(group) {
 			groups = append(groups, group)
 		}
 	}
 	metav1.SetMetaDataAnnotation(obj, oam.AnnotationApplicationGroup, strings.Join(groups, groupSeparator))
+}
+
+// groupAdmitter reports, for the group pattern in force, whether a group is one an Application
+// may run with. The webhook stamps only such groups and the controller acts only as such, so a
+// group the pattern excludes is acted as from neither a request nor a stored annotation.
+func groupAdmitter() func(group string) bool {
+	return regexp.MustCompile(strings.ReplaceAll(AuthenticationGroupPattern, "*", ".*")).MatchString
+}
+
+// identityTrusted reports whether the identity obj records may be acted as: always, unless the
+// VerifyApplicationIdentity gate asks for the webhook's signature and none verifies.
+func identityTrusted(obj *metav1.ObjectMeta) bool {
+	if !utilfeature.DefaultMutableFeatureGate.Enabled(features.VerifyApplicationIdentity) {
+		return true
+	}
+	return VerifyIdentity != nil && VerifyIdentity(obj)
 }
 
 // RecordedUser is the author obj records, as a SubjectAccessReview asks about them: its username
@@ -110,7 +126,7 @@ func SetUserInfoInAnnotation(obj *metav1.ObjectMeta, userInfo authv1.UserInfo) {
 // request for every writer but KubeVela's own, whose Applications keep the annotations it wrote.
 func RecordedUser(obj *metav1.ObjectMeta) (authv1.UserInfo, bool) {
 	if !utilfeature.DefaultMutableFeatureGate.Enabled(features.AuthenticateApplication) || !AuthenticationWithUser ||
-		obj.GetAnnotations()[oam.AnnotationApplicationUsername] == "" {
+		obj.GetAnnotations()[oam.AnnotationApplicationUsername] == "" || !identityTrusted(obj) {
 		return authv1.UserInfo{}, false
 	}
 	author := GetUserInfoInAnnotation(obj)
@@ -121,12 +137,21 @@ func RecordedUser(obj *metav1.ObjectMeta) (authv1.UserInfo, bool) {
 // username, else the service account named, else, with AuthenticateApplication on, the default
 // user. With AuthenticateApplication on and authentication.withUser off, it is always the default
 // user: the webhook keeps no username in that mode, so one found here was not stamped by it.
+//
+// With AuthenticateApplication on the annotations are only as good as the webhook that stamps
+// them, and it does not see every write: it may be unreachable, or the annotations may be older
+// than the gate. So the groups are held to the group pattern again, as the webhook holds them
+// when it stamps. With VerifyApplicationIdentity on as well, an identity that does not bear the
+// webhook's signature is not acted as at all: the Application runs as the default user.
 func GetUserInfoInAnnotation(obj *metav1.ObjectMeta) user.Info {
 	annotations := obj.GetAnnotations()
 	if annotations == nil {
 		annotations = map[string]string{}
 	}
 	authenticated := utilfeature.DefaultMutableFeatureGate.Enabled(features.AuthenticateApplication)
+	if authenticated && !identityTrusted(obj) {
+		return &user.DefaultInfo{Name: AuthenticationDefaultUser}
+	}
 
 	name := annotations[oam.AnnotationApplicationUsername]
 	if serviceAccountName := annotations[oam.AnnotationApplicationServiceAccountName]; serviceAccountName != "" && name == "" {
@@ -140,13 +165,17 @@ func GetUserInfoInAnnotation(obj *metav1.ObjectMeta) user.Info {
 		name = AuthenticationDefaultUser
 	}
 
+	admitted := func(string) bool { return true }
+	if authenticated {
+		admitted = groupAdmitter()
+	}
 	return &user.DefaultInfo{
 		Name: name,
 		Groups: slices.Filter(
 			[]string{},
 			strings.Split(annotations[oam.AnnotationApplicationGroup], groupSeparator),
 			func(s string) bool {
-				return len(strings.TrimSpace(s)) > 0
+				return len(strings.TrimSpace(s)) > 0 && admitted(s)
 			}),
 	}
 }

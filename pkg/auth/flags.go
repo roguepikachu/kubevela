@@ -17,6 +17,7 @@ limitations under the License.
 package auth
 
 import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apiserver/pkg/authentication/user"
 
 	"github.com/oam-dev/kubevela/apis/types"
@@ -34,4 +35,12 @@ var (
 	AuthenticationDefaultUser = user.Anonymous
 	// AuthenticationGroupPattern pattern for the authentication of Group in requests
 	AuthenticationGroupPattern = DefaultAuthenticateGroupPattern
+
+	// SignIdentity records the mutating webhook's signature over the identity an Application
+	// carries. It is nil in a process that does not sign.
+	SignIdentity func(obj *metav1.ObjectMeta)
+	// VerifyIdentity reports whether the identity an Application carries bears a signature of
+	// the mutating webhook. It is nil in a process that cannot verify one, and no identity is
+	// trusted then while the VerifyApplicationIdentity gate is on.
+	VerifyIdentity func(obj *metav1.ObjectMeta) bool
 )
